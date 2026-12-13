@@ -8,6 +8,8 @@ import json
 import logging
 
 from .api.bluetti import APPLICATION_PROFILE
+from .api.product_client import DecoderDownloadError
+from .api.proto_file import has_cached_proto, resolve_proto_file_url
 from .model.product import UserProduct
 from homeassistant.util import Throttle, dt
 from homeassistant.helpers import device_registry as dr, entity_registry as er
@@ -102,14 +104,40 @@ class BluettiData:
         base_dir = hass.data[DOMAIN][DOWNDIR_DATA_KEY]
         save_dir = os.path.join(base_dir, sub_dir)
         local_down_path = save_dir+'/'+device.sn+'.bin'
-        if os.path.exists(local_down_path):
-            __LOGGER__.info(device.sn+'.bin exist,don''t download')
+        if await hass.async_add_executor_job(has_cached_proto, local_down_path):
             device.local_down_path = local_down_path
             return
-        decrypt_info_resp = await device._api_client.get_decrypt_info(device.sn)
-        decrypt_info = decrypt_info_resp.data
-        device.proto_file_url = APPLICATION_PROFILE.config["server"]["gateway"] + AppPath.DECODE_CENTER_API +'/'+ decrypt_info.protoBufFileUrl
-        device.local_down_path = await device._api_client.async_download_and_save_file(device.proto_file_url,save_dir,device.sn+'.bin')
+
+        try:
+            async with asyncio.timeout(BLE_KEY_FETCH_TIMEOUT):
+                decrypt_info_resp = await device._api_client.get_decrypt_info(device.sn)
+            decrypt_info = getattr(decrypt_info_resp, "data", None)
+            device.proto_file_url = resolve_proto_file_url(
+                APPLICATION_PROFILE.config["server"]["gateway"],
+                AppPath.DECODE_CENTER_API,
+                getattr(decrypt_info, "protoBufFileUrl", None),
+            )
+        except Exception as err:
+            __LOGGER__.warning(
+                "BLE decoder metadata unavailable for %s (…%s): %s",
+                device.model, device.sn[-4:], type(err).__name__,
+            )
+            return
+
+        try:
+            device.local_down_path = await device._api_client.async_download_and_save_file(
+                device.proto_file_url, save_dir, device.sn + ".bin"
+            )
+        except DecoderDownloadError as err:
+            __LOGGER__.warning(
+                "BLE decoder download failed for %s (…%s): HTTP %d",
+                device.model, device.sn[-4:], err.status,
+            )
+        except Exception as err:
+            __LOGGER__.warning(
+                "BLE decoder download failed for %s (…%s): %s",
+                device.model, device.sn[-4:], type(err).__name__,
+            )
 
     async def disconnect_all_ble(self,hass):
         for device in self.devices:
@@ -428,7 +456,7 @@ class BluettiDevice:
             return None
 
         if self.local_down_path == '' or self.local_down_path is None:
-            __LOGGER__.warning('proto file not down ok!!!')
+            __LOGGER__.debug("Skipping BLE read: decoder file unavailable")
             return None
 
         if self.device_reader.oak_device.proto_file_path == '':
