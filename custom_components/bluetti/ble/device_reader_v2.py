@@ -70,6 +70,9 @@ class DeviceReaderV2:
         self,  address = None
     ) -> dict | None:
         _LOGGER.debug("Reading data")
+        # Whether this read reached the encryption handshake: only then can
+        # the BLE key be judged (see BluettiDevice.check_ble_server_key)
+        self.handshake_started = False
 
         if self.oak_device is None:
             _LOGGER.error("Device is None")
@@ -126,6 +129,7 @@ class DeviceReaderV2:
 
                     # Encrypt link if needed
                     if self.is_crypting is True:
+                        self.handshake_started = True
                         isSuccess = await self._encrypt_link()
                         if isSuccess == 1:
                             self.is_crypting = False

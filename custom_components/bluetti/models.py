@@ -363,6 +363,11 @@ class BluettiDevice:
             return
         if getattr(self, "_ble_key_refreshed", False):
             return
+        # Only judge the key when the read reached the encryption handshake:
+        # until a first link the lib reports any key as not valid, so a plain
+        # connection timeout would otherwise fetch a new key for nothing.
+        if not getattr(self.device_reader, "handshake_started", False):
+            return
         try:
             key_ok = await self.device_reader.is_device_key_ok()
         except Exception:
