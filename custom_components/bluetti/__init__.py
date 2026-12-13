@@ -221,10 +221,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: BluettiConfigEntry) -> 
     #     await LOCALIZATION_MANAGER.async_cleanup()
     await disconnect_ws(hass, entry)
 
-    # remove download file
+    # Keep the decoder cache across reloads and shutdowns. A reload must not
+    # make a previously working local BLE device depend on a cloud download.
     bluetti_devices: BluettiData = hass.data[DOMAIN][entry.entry_id]["bluettiDevices"]
     await bluetti_devices.disconnect_all_ble(hass)
-    await bluetti_devices.remove_download_file(hass)
 
     # reload config file
     await APPLICATION_PROFILE.unload();
