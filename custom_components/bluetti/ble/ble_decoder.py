@@ -96,7 +96,11 @@ class bleDecoder:
 
     def encrypt_link(self, data: bytearray):
         if not self.enable or self.oak_device.server_key == None or self.oak_device.server_key == '':
-            _LOGGER.error(f'encrypt link not self.enable:{self.enable} server_key:{self.oak_device.server_key}') 
+            _LOGGER.error(
+                "BLE encryption unavailable (enabled=%s, key_present=%s)",
+                self.enable,
+                bool(self.oak_device.server_key),
+            )
             return 3, b''
         if data == None:
             data = b''
