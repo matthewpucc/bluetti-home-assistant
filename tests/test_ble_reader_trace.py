@@ -118,10 +118,10 @@ class ReaderTests(IsolatedAsyncioTestCase):
             data = await obj.read_data()
         events = [r["event"] for r in rows]
         self.assertLess(events.index("notify.rx"), events.index("notify.ready"))
-        self.assertIn("notify.late", events)
-        self.assertNotIn("handshake.input", events)
-        self.assertIn("reader.timeout", events)
-        self.assertIsNone(data)
+        self.assertNotIn("notify.late", events)
+        self.assertIn("handshake.input", events)
+        self.assertNotIn("reader.timeout", events)
+        self.assertEqual(data, {"SOC": 73})
 
     async def test_reconnect(self):
         rows = []
@@ -133,8 +133,10 @@ class ReaderTests(IsolatedAsyncioTestCase):
             data = await obj.read_data()
         events = [r["event"] for r in rows]
         self.assertIn("connect.end", events)
-        self.assertNotIn("notify.start", events)
-        self.assertIsNone(data)
+        self.assertIn("notify.start", events)
+        self.assertIn("link.reset", events)
+        self.assertEqual(obj.client.subscriptions, 2)
+        self.assertEqual(data, {"SOC": 73})
 
     async def test_empty_command(self):
         rows = []
@@ -142,6 +144,5 @@ class ReaderTests(IsolatedAsyncioTestCase):
         await obj.read_data()
         rows.clear()
         await obj._async_send_command(Read("empty"))
-        self.assertEqual(obj.client.writes.count(b""), 1)
-        self.assertTrue(any(r["event"] == "command.write" and r["size"] == 0
-                            for r in rows))
+        self.assertEqual(obj.client.writes.count(b""), 0)
+        self.assertEqual([r["event"] for r in rows], ["command.empty"])
