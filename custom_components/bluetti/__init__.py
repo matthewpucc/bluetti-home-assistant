@@ -15,6 +15,7 @@ from homeassistant.helpers import storage
 from homeassistant.loader import async_get_integration
 
 from .models import BluettiData
+from .ble_trace import OFF, start_trace
 from .oauth import AsyncConfigEntryAuth, AuthTokenRefresh
 from .api.bluetti import APPLICATION_PROFILE
 from .api.product_client import ProductClient
@@ -102,11 +103,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: BluettiConfigEntry) -> b
 
     selected_products = [p for p in all_products if p.sn in enabled_devices]
 
+    traces = {}
     # check ble key is ok
     is_update_entry = False
     for device in selected_products:
         if device.control_mode != ControlMode.BLE:
             continue
+        trace = traces[device.sn] = start_trace(hass, device.sn)
+        trace.event("setup.ble", key=bool(device.server_key),
+                    mapped=device.sn in entry.options.get("device_mapping", {}).values())
         # Use the stored key when there is one: every request to the cloud
         # returns a new key, and the device may accept it only after its next
         # cloud sync (up to hours). An expired key is refreshed at runtime.
@@ -114,10 +119,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: BluettiConfigEntry) -> b
             continue
         try:
             async with asyncio.timeout(BLE_KEY_FETCH_TIMEOUT):
+                trace.event("metadata.setup")
                 decrypt_info_resp = await product_client.get_decrypt_info(device.sn)
+                trace.metadata(decrypt_info_resp, device.server_key)
             new_key = decrypt_info_resp.data.encryptKey
         except Exception as err:
-            __LOGGER__.warning("Could not refresh the BLE key of %s: %s", device.sn, err)
+            trace.event("metadata.setup_error", error=type(err).__name__)
+            __LOGGER__.warning("BLE setup key unavailable (%s)", type(err).__name__)
             continue
         if new_key and new_key != device.server_key:
             device.server_key = new_key
@@ -168,14 +176,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: BluettiConfigEntry) -> b
 
     hasBleControl = any(device.control_mode == ControlMode.BLE for device in bluetti_devices.devices)
     if hasBleControl:
-        from .ble.ble_decoder import start_ble_lib
-        await start_ble_lib(hass)
+        from .ble import ble_decoder
+        for trace in traces.values():
+            trace.event("library.start")
+        try:
+            await ble_decoder.start_ble_lib(hass)
+        except Exception as err:
+            for trace in traces.values():
+                trace.event("library.error", error=type(err).__name__)
+            raise
+        for trace in traces.values():
+            trace.event("library.end", loaded=ble_decoder.bluetti_ble_lib is not None,
+                        path=bool(ble_decoder.ble_lib_path))
 
     # initialize data storage structure
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN].setdefault(entry.entry_id, {})
 
     for device in bluetti_devices.devices:
+        device.trace = traces.get(device.sn, OFF)
         device._api_client = product_client
         device.name = device.sn
         device._hass = hass
@@ -187,6 +206,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: BluettiConfigEntry) -> b
         "stompClient": stomp_client,
     })
 
+    for trace in traces.values():
+        trace.event("platforms.start")
     await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
 
     async def _after_bluetti_setup_ok(event):
@@ -196,6 +217,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: BluettiConfigEntry) -> b
             if device.control_mode == ControlMode.CLOUD:
                 asyncio.run_coroutine_threadsafe(device.async_update(), hass.loop)
 
+        for trace in traces.values():
+            trace.event("decoder.schedule")
         # start ble proto file down
         await bluetti_devices.asyc_start_down_proto(hass=hass)
 
@@ -224,6 +247,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: BluettiConfigEntry) -> 
     # Keep the decoder cache across reloads and shutdowns. A reload must not
     # make a previously working local BLE device depend on a cloud download.
     bluetti_devices: BluettiData = hass.data[DOMAIN][entry.entry_id]["bluettiDevices"]
+    for device in bluetti_devices.devices:
+        device.trace.event("unload")
     await bluetti_devices.disconnect_all_ble(hass)
 
     # reload config file

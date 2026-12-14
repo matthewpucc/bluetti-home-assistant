@@ -27,6 +27,7 @@ import voluptuous as vol
 
 from.ble.utils.device_builder import is_device_support
 from .api.product_client import ProductClient
+from .ble_trace import OFF, start_trace
 from .const import DOMAIN, INTEGRATION_NAME,EVENT_TOKEN_EXPIRED,NOTIFY_ID_TOKEN_EXPIRED,AppPath,ControlMode
 
 __LOGGER__ = logging.getLogger(__name__)
@@ -170,9 +171,13 @@ class OAuth2FlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, doma
 
                 # get decrypt info and check all device is support ble
                 unsupported_sn = []
+                trace = OFF
                 try:
                     for product in selected_products:
+                        trace = start_trace(self.hass, product.sn)
+                        trace.event("metadata.selection", matched=product.sn in device_mapping.values())
                         decrypt_info_resp = await self._product_client.get_decrypt_info(product.sn)
+                        trace.metadata(decrypt_info_resp, getattr(product, "server_key", None))
                         decrypt_info = decrypt_info_resp.data
                         product.server_key = decrypt_info.encryptKey
                         product.proto_file_url = APPLICATION_PROFILE.config["server"]["gateway"] + AppPath.DECODE_CENTER_API +'/'+ decrypt_info.protoBufFileUrl
@@ -180,6 +185,7 @@ class OAuth2FlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, doma
                         if not await is_device_support(self.hass,product.model):
                             unsupported_sn.append(product.sn)
                 except Exception as e:
+                    trace.event("selection.error", error=type(e).__name__)
                     errorDesc = f"Get Ble Key Error,Please try again later."
 
                 if unsupported_sn:

@@ -4,12 +4,12 @@ import logging
 import asyncio
 
 from abc import abstractmethod
-from json import dumps
 from typing import Any, TypeVar, Generic
 
 from pydantic import TypeAdapter
 from homeassistant.core import HomeAssistant
 
+from ..ble_trace import start_trace
 from .unify_response import UnifyResponse
 from ..const import Method, EVENT_TOKEN_EXPIRED, TOKEN_REJECTED_CODES
 from ..application_exception import ApplicationRuntimeException
@@ -96,10 +96,10 @@ class Bluetti(Generic[T]):
         # Remove None values from params and json
         if params:
             params = {k: v for k, v in params.items() if v is not None}
-            self.logger.debug("======> Client request parameters: %s", params)
+
         if body:
             body = {k: v for k, v in body.items() if v is not None}
-            self.logger.debug("======> Client request body: %s", dumps(body))
+
             headers["Content-Type"] = "application/json"
 
         async with self._httpSession.request(
@@ -109,13 +109,17 @@ class Bluetti(Generic[T]):
                 json=body,
                 params=params,
         ) as response:
-            self.logger.debug("<====== Server response status %s from %s", response.status, response.url)
+            if path.endswith("/getDeviceDecodeInfo"):
+                start_trace(self._hass, (params or {}).get("deviceSn")).event(
+                    "metadata.http", status=response.status
+                )
+            self.logger.debug("Server response status %s", response.status)
             self.logger.debug("<====== Server response type is: %s", response.content_type)
 
             if not response.ok:
                 # await raise_for_status(resp)
                 errText = await response.text()
-                self.logger.error("response.status:%s text:%s", response.status, errText)
+                self.logger.error("BLUETTI API HTTP %s", response.status)
                 raise ApplicationRuntimeException(msgCode=response.status, data=errText)
 
             # if not response.content_type.lower().startswith("application/json"):

@@ -9,6 +9,7 @@ from bleak import BleakClient, BleakError, BleakScanner
 
 from .devices.base_device.oak_device import OakDevice
 from .exceptions import BadConnectionError, ModbusError, ParseError
+from ..ble_trace import OFF, command_name, safe_values
 from .ble_decoder import bleDecoder
 from .utils.commands import OakReadCmd,OakWriteCmd
 
@@ -37,6 +38,7 @@ class DeviceReaderV2:
         max_retries: int = 5,
     ) -> None:
         self.client = bleak_client
+        self.trace = getattr(getattr(oak_device, "bluetti_device", None), "trace", OFF)
         self.oak_device = oak_device
         self.create_future = future_builder_method
         self.polling_timeout = polling_timeout
@@ -72,6 +74,8 @@ class DeviceReaderV2:
         _LOGGER.debug("Reading data")
         # Whether this read reached the encryption handshake: only then can
         # the BLE key be judged (see BluettiDevice.check_ble_server_key)
+        self.trace.event("reader.begin", connected=self._client_is_connected(),
+                         notifier=self.has_notifier, encrypted=self.enable_crypt)
         self.handshake_started = False
 
         if self.oak_device is None:
@@ -79,6 +83,8 @@ class DeviceReaderV2:
             return None
 
         proto_data_ok = await self.ble_decoder_module.load_device_proto()
+        self.trace.event("decoder.load", ok=bool(proto_data_ok),
+                         size=len(getattr(self.ble_decoder_module, "proto_data", None) or b""))
         if proto_data_ok == False:
             _LOGGER.error(f"proto data {self.oak_device.proto_file_path} load fail!!!")
             return None
@@ -91,7 +97,9 @@ class DeviceReaderV2:
         parsed_data: dict = {}
 
         if not self.enable_crypt and not self._client_is_connected():
+            self.trace.event("scan.start")
             await self._detect_encryption()
+            self.trace.event("scan.end", encrypted=self.enable_crypt)
 
         async with self.polling_lock:
             try:
@@ -102,14 +110,17 @@ class DeviceReaderV2:
                             if not self.client.is_connected:
                                 
                                 self.ble_decoder_module.start(self.enable_crypt)   # start bluetti crypt module
+                                self.trace.event("connect.start", attempt=attempt, notifier=self.has_notifier)
                                 await self.client.connect()
 
+                                self.trace.event("connect.end", connected=self.client.is_connected)
                                 # Check if we need to encrypt the link
                                 if self.enable_crypt is True:
                                     self.is_crypting = True
 
                             break
                         except Exception as e:
+                            self.trace.event("connect.error", attempt=attempt, error=type(e).__name__)
                             if attempt == self.max_retries:
                                 raise e # pass exception on max_retries attempt
                             else:
@@ -117,12 +128,15 @@ class DeviceReaderV2:
                                 _LOGGER.error(f"{self.oak_device.sn} connect_ble error：{e}", exc_info=True)
                                 await asyncio.sleep(2)
 
+                    self.trace.event("notify.check", subscribed=self.has_notifier)
                     # Attach notifier if needed
                     if not self.has_notifier:
+                        self.trace.event("notify.start")
                         await self.client.start_notify(
                             NOTIFY_UUID, self._notification_handler
                         )
                         self.has_notifier = True
+                        self.trace.event("notify.ready")
                         _LOGGER.debug(f'start notify')
 
                     _LOGGER.debug(f'ble is conneceted:{self.client.is_connected}')
@@ -130,7 +144,9 @@ class DeviceReaderV2:
                     # Encrypt link if needed
                     if self.is_crypting is True:
                         self.handshake_started = True
+                        self.trace.event("handshake.start")
                         isSuccess = await self._encrypt_link()
+                        self.trace.event("handshake.end", ok=isSuccess == 1)
                         if isSuccess == 1:
                             self.is_crypting = False
                             _LOGGER.info(f'bluetti device {self.oak_device.sn} connect success!')
@@ -146,25 +162,28 @@ class DeviceReaderV2:
                     # Execute polling commands
                     for command in polling_commands:
                         try:
-                            body = await self._async_send_command(command)                        
-                            _LOGGER.debug(f"polling cmd:{command.fn_code} resultype:{type(body)} body:{body}")
+                            body = await self._async_send_command(command)
+                            self.trace.event("command.result", command=command_name(command),
+                                             count=len(body) if isinstance(body, dict) else 0,
+                                             **safe_values(body))
+                            _LOGGER.debug("Polling result type %s", type(body).__name__)
                             if type(body) is dict:
                                 parsed_data.update(body)
                         except ParseError:
                             _LOGGER.warning("Got a parse exception")
 
             except TimeoutError as err:
+                self.trace.event("reader.timeout")
                 _LOGGER.error(f"Polling timed out ({self.polling_timeout}s). Trying again later", exc_info=err)
                 await self._stop_notify()
                 self.ble_decoder_module.encrypt_link_clear()
                 return None
             except BleakError as err:
+                self.trace.event("reader.error", error=type(err).__name__)
                 _LOGGER.error("Bleak error: %s", err)
                 await self._stop_notify()
                 self.ble_decoder_module.encrypt_link_clear()
                 return None
-            finally:
-                _LOGGER.debug(f'Read Data Ok')
             # Check if dict is empty
             if not parsed_data:
                 return None
@@ -205,9 +224,12 @@ class DeviceReaderV2:
         self._notify_generation += 1
         self._cancel_fragment_timer()
         self.notify_response = bytearray()
+        self.trace.event("wait.armed", generation=self._notify_generation,
+                         handshake=self.is_crypting)
         self.notify_future = self.create_future()
 
     async def _stop_notify(self):
+        self.trace.event("notify.stop", subscribed=self.has_notifier)
         self._notify_generation += 1
         self._cancel_fragment_timer()
         if self.has_notifier:
@@ -237,8 +259,10 @@ class DeviceReaderV2:
                     
                     self.crypt_packs.append(self.notify_response.hex())
                     # use crypt module to connect bluetti device
+                    self.trace.event("handshake.input", size=len(self.notify_response))
                     status, response = self.ble_decoder_module.encrypt_link(self.notify_response)
 
+                    self.trace.event("handshake.status", status=status, size=len(response or b""))
                     if (3 == status):
                         """ Read the Serial Number and determine if it is authorized """
                         read_commands = self.oak_device.read_sn_command
@@ -267,6 +291,7 @@ class DeviceReaderV2:
                     retries += 1
 
                 except asyncio.TimeoutError:
+                    self.trace.event("handshake.timeout", attempt=retries + 1)
                     retries += 1
                     _LOGGER.warning(f'{self.oak_device.sn} encrypt link timeout ')
             if retries >= (max_retries-1):
@@ -286,8 +311,8 @@ class DeviceReaderV2:
 
             # encrypt message
             length, cmd = self.ble_decoder_module.get_read_cmd_message(command)
-            logging.debug("send len: " + str(length) + " message: " + cmd.hex())
 
+            self.trace.event("command.write", command=command_name(command), size=len(cmd))
             await self.client.write_gatt_char(WRITE_UUID, bytes(cmd))
 
             # Wait for response
@@ -303,16 +328,17 @@ class DeviceReaderV2:
             return res
 
         except TimeoutError:
+            self.trace.event("command.timeout", command=command_name(command))
             _LOGGER.debug("Polling single command timed out")
         except ModbusError as err:
+            self.trace.event("command.error", error=type(err).__name__)
             _LOGGER.debug(
                 "Got an invalid request error for %s: %s",
                 command,
                 err,
             )
         except (BadConnectionError, BleakError) as err:
-            # Ignore other errors
-            pass
+            self.trace.event("command.error", error=type(err).__name__)
 
         # caught an exception, return empty bytes object
         return bytes()
@@ -360,12 +386,17 @@ class DeviceReaderV2:
         """Handle bt data."""
         _LOGGER.debug("_notification_handler (%d bytes)", len(data))
 
+        self.trace.event("notify.rx", size=len(data), generation=self._notify_generation,
+                         handshake=self.is_crypting,
+                         waiting=self.notify_future is not None and not self.notify_future.done())
         if self.is_crypting and data.hex() in self.crypt_packs:
+            self.trace.event("notify.duplicate")
             return
 
         # Late fragments of a response we already finished, or notifies that
         # arrive after a timeout.
         if self.notify_future is None or self.notify_future.done():
+            self.trace.event("notify.late", handshake=self.is_crypting)
             _LOGGER.warning(
                 "Ignoring late BLE notification (%d bytes) for %s",
                 len(data),
@@ -426,6 +457,7 @@ class DeviceReaderV2:
             try:
                 decoded = self.ble_decoder_module.message_handle(command, payload)
             except Exception as err:
+                self.trace.event("decode.error", command=command_name(command), error=type(err).__name__)
                 _LOGGER.warning(
                     "Failed to decode BLE response for %s: %s",
                     getattr(command, "fn_code", command),

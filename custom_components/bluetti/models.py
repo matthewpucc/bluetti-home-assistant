@@ -9,6 +9,7 @@ import logging
 
 from .api.bluetti import APPLICATION_PROFILE
 from .api.product_client import DecoderDownloadError
+from .ble_trace import OFF, safe_values
 from .api.proto_file import has_cached_proto, resolve_proto_file_url
 from .model.product import UserProduct
 from homeassistant.util import Throttle, dt
@@ -101,16 +102,21 @@ class BluettiData:
         if device.control_mode != ControlMode.BLE:
             return
         
+        trace = getattr(device, "trace", OFF)
+        trace.event("decoder.check")
         base_dir = hass.data[DOMAIN][DOWNDIR_DATA_KEY]
         save_dir = os.path.join(base_dir, sub_dir)
         local_down_path = save_dir+'/'+device.sn+'.bin'
         if await hass.async_add_executor_job(has_cached_proto, local_down_path):
             device.local_down_path = local_down_path
+            trace.event("decoder.hit")
             return
 
         try:
             async with asyncio.timeout(BLE_KEY_FETCH_TIMEOUT):
+                trace.event("decoder.miss", stored_url=bool(getattr(device, "proto_file_url", None)))
                 decrypt_info_resp = await device._api_client.get_decrypt_info(device.sn)
+                trace.metadata(decrypt_info_resp, getattr(device, "server_key", None))
             decrypt_info = getattr(decrypt_info_resp, "data", None)
             device.proto_file_url = resolve_proto_file_url(
                 APPLICATION_PROFILE.config["server"]["gateway"],
@@ -118,6 +124,7 @@ class BluettiData:
                 getattr(decrypt_info, "protoBufFileUrl", None),
             )
         except Exception as err:
+            trace.event("decoder.metadata_error", error=type(err).__name__)
             __LOGGER__.warning(
                 "BLE decoder metadata unavailable for %s (…%s): %s",
                 device.model, device.sn[-4:], type(err).__name__,
@@ -125,15 +132,19 @@ class BluettiData:
             return
 
         try:
+            trace.event("decoder.download")
             device.local_down_path = await device._api_client.async_download_and_save_file(
                 device.proto_file_url, save_dir, device.sn + ".bin"
             )
+            trace.event("decoder.saved", status=200, ready=bool(device.local_down_path))
         except DecoderDownloadError as err:
+            trace.event("decoder.http_error", status=err.status)
             __LOGGER__.warning(
                 "BLE decoder download failed for %s (…%s): HTTP %d",
                 device.model, device.sn[-4:], err.status,
             )
         except Exception as err:
+            trace.event("decoder.download_error", error=type(err).__name__)
             __LOGGER__.warning(
                 "BLE decoder download failed for %s (…%s): %s",
                 device.model, device.sn[-4:], type(err).__name__,
@@ -386,28 +397,35 @@ class BluettiDevice:
         """
         if self.device_reader is None:
             return
+        trace = getattr(self, "trace", OFF)
         if data is not None:
             self._ble_key_refreshed = False
             return
         if getattr(self, "_ble_key_refreshed", False):
+            trace.event("key.latched")
             return
         # Only judge the key when the read reached the encryption handshake:
         # until a first link the lib reports any key as not valid, so a plain
         # connection timeout would otherwise fetch a new key for nothing.
         if not getattr(self.device_reader, "handshake_started", False):
+            trace.event("key.no_handshake")
             return
         try:
             key_ok = await self.device_reader.is_device_key_ok()
         except Exception:
             key_ok = None
+        trace.event("key.verdict", status=key_ok if type(key_ok) is int else None)
         if key_ok != 0:
             return
 
         now_time = time.time()
         if now_time - getattr(self, "_ble_key_refresh_time", 0.0) < 600:
+            trace.event("key.cooldown")
             return
         self._ble_key_refresh_time = now_time
+        trace.event("key.refresh")
         if await self._refresh_ble_key(now_time):
+            trace.event("key.replaced")
             self._ble_key_refreshed = True
 
     async def _refresh_ble_key(self, now_time) -> bool:
@@ -419,9 +437,11 @@ class BluettiDevice:
         try:
             async with asyncio.timeout(BLE_KEY_FETCH_TIMEOUT):
                 resp = await api_client.get_decrypt_info(self.sn)
+            getattr(self, "trace", OFF).metadata(resp, self.server_key)
             new_key = resp.data.encryptKey
         except Exception as err:
-            __LOGGER__.warning("Could not refresh the BLE key of %s: %s", self.sn, err)
+            getattr(self, "trace", OFF).event("key.error", error=type(err).__name__)
+            __LOGGER__.warning("BLE key unavailable (%s)", type(err).__name__)
             return False
         if not new_key or new_key == self.server_key:
             __LOGGER__.info("BLE key of %s unchanged", self.sn)
@@ -456,7 +476,7 @@ class BluettiDevice:
             return None
 
         if self.local_down_path == '' or self.local_down_path is None:
-            __LOGGER__.debug("Skipping BLE read: decoder file unavailable")
+            getattr(self, "trace", OFF).event("poll.no_decoder")
             return None
 
         if self.device_reader.oak_device.proto_file_path == '':
@@ -532,6 +552,8 @@ class BluettiDevice:
 
         if updated_count >= 0:
             __LOGGER__.debug(f"Updated {updated_count} states for device {self.name} from Bluetooth: {', '.join(updated_fields)}")
+        getattr(self, "trace", OFF).event("publish", changed=updated_count,
+                                          **safe_values(coordinator_data))
         await self.publish_updates()
 
 

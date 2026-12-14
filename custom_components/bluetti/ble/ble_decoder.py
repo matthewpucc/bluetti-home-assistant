@@ -3,6 +3,7 @@ import logging
 from importlib import import_module
 import os
 
+from ..ble_trace import OFF
 from .utils.commands import OakReadCmd,OakWriteCmd
 from .devices.base_device.oak_device import OakDevice
 from custom_components.bluetti.application_utils import EnvUtils
@@ -104,6 +105,8 @@ class bleDecoder:
             return 3, b''
         if data == None:
             data = b''
+        trace = getattr(getattr(self.oak_device, "bluetti_device", None), "trace", OFF)
+        trace.event("native.handshake")
         message, ret,message_len = bluetti_ble_lib.crypt_link(self.mode_sn,self.oak_device.server_key,bytes(data),len(data))
         if message == None:
             message = b''
@@ -113,7 +116,7 @@ class bleDecoder:
         if not self.enable:
             return 0, b''
         message,message_len = bluetti_ble_lib.get_read_encrypt_cmd(self.mode_sn,self.proto_data,len(self.proto_data),cmd.fn_code,self.oak_device.slave_addr)
-        _LOGGER.debug(f'get_read_cmd_message fncode:{cmd.fn_code} message: {message.hex()}')
+        _LOGGER.debug("Read command length %d", len(message))
         return len(message), message
     
     def get_write_cmd_message(self, cmd: OakWriteCmd):
@@ -122,7 +125,7 @@ class bleDecoder:
         message = b''
         if cmd.write_type == 3:
             message,message_len = bluetti_ble_lib.get_write_single_encrypt_cmd(self.mode_sn,self.proto_data,len(self.proto_data),cmd.fn_code,self.oak_device.slave_addr,cmd.write_value)
-        _LOGGER.debug(f'get_write_cmd_message fncode:{cmd.fn_code} message: {message.hex()}')
+        _LOGGER.debug("Write command length %d", len(message))
         return len(message), message
     
     def message_handle(self, cmd: OakReadCmd,data: bytearray):

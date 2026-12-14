@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 import logging
 
@@ -52,6 +53,9 @@ class PollingCoordinator(DataUpdateCoordinator):
 
         #bluettidevice network model, oakdevice ble op device model
         self.bluetti_device = bluetti_device
+        self.trace = bluetti_device.trace
+        self.trace.event("coordinator", mapped=bool(address), interval_s=polling_interval,
+                         timeout_s=polling_timeout, retries=max_retries)
         self.address = address
         self.persistent_conn = persistent_conn
         self.polling_timeout = polling_timeout
@@ -88,14 +92,17 @@ class PollingCoordinator(DataUpdateCoordinator):
         self.logger.debug("init_ble")
         try:
             if self.address == None or self.address == '':
+                self.trace.event('init.no_address')
                 return None
             
             oak_device = build_device_v2(self.address, self.bluetti_device)
             if oak_device is None:
+                self.trace.event("init.unsupported")
                 return None
             
             ble_device = bluetooth.async_ble_device_from_address(self.hass, self.address)
             if ble_device is None:
+                self.trace.event("init.no_device")
                 self.logger.error("Device %s not available", mac_loggable(self.address))
                 return None
             self.client = BleakClient(ble_device,mtu_size=200)
@@ -109,7 +116,9 @@ class PollingCoordinator(DataUpdateCoordinator):
                 max_retries = self.max_retries,
             )
             self.init_ok = True
+            self.trace.event("init.ready")
         except Exception as e:
+            self.trace.event('init.error', error=type(e).__name__)
             self.address = ''
             self.logger.error(f"connect_ble error：{e}", exc_info=True)
             
@@ -123,6 +132,19 @@ class PollingCoordinator(DataUpdateCoordinator):
         so entities can quickly look up their data.
         """
 
+        self.trace.begin(self.bluetti_device.bluetooth_connected)
+        try:
+            data = await self._poll_ble()
+        except asyncio.CancelledError:
+            self.trace.event("poll.cancelled")
+            raise
+        except Exception as err:
+            self.trace.event("poll.error", error=type(err).__name__)
+            raise
+        self.trace.result(data, self.bluetti_device.bluetooth_connected)
+        return data
+
+    async def _poll_ble(self):
         self.check_address()
         self.init_ble()
 
@@ -135,6 +157,7 @@ class PollingCoordinator(DataUpdateCoordinator):
         # Check if device is connected
         if not self.bluetti_device.bluetooth_connected:
             if not bluetooth.async_address_present(self.hass, self.address, connectable=True):
+                self.trace.event("poll.no_advertisement")
                 self.logger.warning(f"Device {self.bluetti_device.name}(0x{id(self)}) not connected and have no adv pack,don't update ble data")
                 return None      
 
@@ -147,7 +170,7 @@ class PollingCoordinator(DataUpdateCoordinator):
         Avoids BleakScanner.discover() on every poll
         """
         reader = getattr(self.bluetti_device, "device_reader", None)
-        if reader is None or reader.enable_crypt or not self.address:
+        if reader is None or not self.address:
             return
         try:
             service_info = bluetooth.async_last_service_info(
@@ -156,7 +179,8 @@ class PollingCoordinator(DataUpdateCoordinator):
         except Exception as err:
             self.logger.debug("Could not read cached BLE advertisement: %s", err)
             return
-        if service_info is None:
+        self.trace.advertisement(service_info)
+        if service_info is None or reader.enable_crypt:
             return
         manufacturer_data = getattr(service_info, "manufacturer_data", None) or {}
         if any(payload == b"BLUETTF" for payload in manufacturer_data.values()):
